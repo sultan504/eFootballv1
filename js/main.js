@@ -37,6 +37,7 @@ let meKey = '';
 let staleDeviceNotice = false;
 let currentView = 'homeView';
 const myFx = { list: [], sig: '' };
+const chat = { list: [], sig: '' };      // opponents this team can WhatsApp (only when signed in)
 const drafts = {};            // typed-but-unsent scores, so live refreshes never wipe them
 const editing = new Set();    // fixtures where the player chose "change my score"
 
@@ -75,7 +76,7 @@ function saveDevice(obj) {
   try { localStorage.setItem(DEVICE_KEY, JSON.stringify(obj)); return true; } catch (e) { return false; }
 }
 function clearDevice() {
-  device = null; myFx.list = []; myFx.sig = '';
+  device = null; myFx.list = []; myFx.sig = ''; chat.list = []; chat.sig = '';
   try { localStorage.removeItem(DEVICE_KEY); } catch (e) { /* ignore */ }
 }
 
@@ -110,7 +111,7 @@ if ('serviceWorker' in navigator) {
 function tick() {
   if (document.hidden) return;
   renderHome();
-  if (device) loadMyFixtures();
+  if (device) { loadMyFixtures(); loadChatContacts(); }
 }
 
 // ---------------------------------------------------------------- navigation
@@ -129,7 +130,7 @@ function showView(id) {
   try { history.replaceState(null, '', '#' + id); } catch (e) { /* ignore */ }
   window.scrollTo({ top: 0 });
   if (id === 'bracketView') renderBracket();
-  if (id === 'meView') { renderMe(); if (device) loadMyFixtures(); }
+  if (id === 'meView') { renderMe(); if (device) { loadMyFixtures(); loadChatContacts(); } }
 }
 
 function updateGroupsTab() {
@@ -217,7 +218,7 @@ async function loadMatches() {
   allMatches = data || [];
   renderHome();
   renderBracket();
-  if (device) loadMyFixtures();
+  if (device) { loadMyFixtures(); loadChatContacts(); }
 }
 
 function subscribeRealtime() {
@@ -317,8 +318,12 @@ function renderHomeMine() {
   const openMin = (settings && settings.submission_open_minutes) ?? 10;
   const canSubmit = next && next.scheduled_time && next.status !== 'pending_teams' &&
     Date.now() >= new Date(next.scheduled_time).getTime() - openMin * 60000;
+  const nextChat = next ? chatFor(next.id) : null;
   box.innerHTML = `<div class="feed-title"><span>Your next match</span></div>` + (next
-    ? fixtureRow(next, true) + (canSubmit ? `<div style="margin:-2px 0 14px;"><button type="button" class="btn btn-primary btn-block" data-go="meView">Submit your result</button></div>` : '')
+    ? fixtureRow(next, true) + ((canSubmit || nextChat) ? `<div class="next-actions">
+        ${nextChat ? chatButtonHtml(nextChat, 'btn-chat-lg') : ''}
+        ${canSubmit ? `<button type="button" class="btn btn-primary" data-go="meView">Submit your result</button>` : ''}
+      </div>` : '')
     : `<div class="glass glass-pad hint" style="margin-bottom:14px;">No upcoming match for ${escapeHtml(device.team_name)} yet — the admin will schedule it.</div>`);
   box.querySelectorAll('[data-go]').forEach((b) => b.addEventListener('click', () => showView(b.dataset.go)));
 }
@@ -401,13 +406,12 @@ function teamRecord(teamId) {
 function standingsTable(rows, qualifiers, highlightId) {
   return `<div class="table-wrap" style="box-shadow:none; padding:0;">
     <table class="standings-table">
-      <thead><tr><th>#</th><th>Team</th><th>P</th><th>W</th><th>D</th><th>L</th><th>GF</th><th>GA</th><th>GD</th><th>Pts</th></tr></thead>
+      <thead><tr><th>#</th><th>Team</th><th>P</th><th>W</th><th>D</th><th>L</th><th>GD</th><th>Pts</th></tr></thead>
       <tbody>${rows.map((r) => `
         <tr data-team-id="${r.team_id}" class="${r.position <= qualifiers ? 'qualified' : ''} ${r.team_id === highlightId ? 'is-me' : ''}">
           <td><span class="pos-cell">${r.position}</span></td>
           <td><div class="st-team">${crest(r, 'crest-sm')}<span>${escapeHtml(r.team_name)}</span></div></td>
           <td>${r.played}</td><td>${r.won}</td><td>${r.drawn}</td><td>${r.lost}</td>
-          <td>${r.goals_for}</td><td>${r.goals_against}</td>
           <td>${r.goal_diff > 0 ? '+' : ''}${r.goal_diff}</td>
           <td class="pts">${r.points}</td>
         </tr>`).join('')}
@@ -475,7 +479,7 @@ function openTeamProfile(teamId) {
       </div>
     </div>
     <div class="stat-tiles">
-      ${[['P', rec.played.length], ['W', rec.W], ['D', rec.D], ['L', rec.L], ['GF', rec.GF], ['GA', rec.GA]]
+      ${[['P', rec.played.length], ['W', rec.W], ['D', rec.D], ['L', rec.L]]
         .map(([k, v]) => `<div class="stat-tile"><div class="num">${v}</div><div class="lbl">${k}</div></div>`).join('')}
     </div>
     <h4 class="tp-h">Form</h4><div class="pill-row">${form}</div>
@@ -625,6 +629,57 @@ function matchCardHtml(m) {
   </div>`;
 }
 
+// ---------------------------------------------------------------- CHAT OPPONENT (WhatsApp)
+// Only exists for a signed-in team (this phone holds its code). The server hands
+// back a number ONLY for a team you have an unplayed fixture with — see
+// sql/02_chat_opponent.sql — so nothing here can be unlocked by editing the page.
+async function loadChatContacts() {
+  if (!device) { chat.list = []; chat.sig = ''; return; }
+  const { data, error } = await sb.rpc('my_chat_contacts', { p_team_id: device.team_id, p_code: device.code });
+  if (!device) return;                       // signed out while we waited
+  if (error || !data) return;                // keep what we had (weak connection)
+  // chat is only for a SCHEDULED match that has no result submitted yet (the server enforces this too)
+  const list = data.ok ? (data.contacts || []).filter((c) => c.kickoff) : [];
+  const sig = JSON.stringify(list);
+  if (sig === chat.sig) return;
+  chat.list = list; chat.sig = sig;
+  renderChatList();
+  renderHomeMine();
+}
+
+const chatFor = (matchId) => chat.list.find((c) => c.match_id === matchId);
+
+function waLink(c) {
+  const tName = (settings && settings.tournament_name) || 'the eFootball Championship';
+  const text = `Hi ${c.opponent_name}! ${device.team_name} here, from ${tName}. We're drawn to play`
+    + `${c.round_name ? ' (' + c.round_name + ')' : ''}${c.kickoff ? ' — currently set for ' + fmtDayTime(c.kickoff) : ''}. When are you free to play?`;
+  return `https://wa.me/${encodeURIComponent(c.whatsapp)}?text=${encodeURIComponent(text)}`;
+}
+
+const CHAT_ICON = '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 11.5a8 8 0 0 1-11.9 7L3.5 20l1.5-4.7A8 8 0 1 1 20.5 11.5z"/><path d="M9 9.5c.3 2.4 2.6 4.7 5 5l1.4-1.4-1.9-1-.8.8c-.8-.4-1.4-1-1.8-1.8l.8-.8-1-1.9z"/></svg>';
+
+function chatButtonHtml(c, extraClass) {
+  if (!c || !c.whatsapp) return '<span class="hint" style="margin:0;">No number on file</span>';
+  return `<a class="btn btn-sm btn-chat ${extraClass || ''}" href="${escapeHtml(waLink(c))}" target="_blank" rel="noopener noreferrer">${CHAT_ICON}<span>Chat opponent</span></a>`;
+}
+
+function renderChatList() {
+  const box = $('chatOpponents');
+  if (!box || !device) return;
+  if (!chat.list.length) {
+    box.innerHTML = `<div class="glass glass-pad hint" style="margin:0;">Once the admin has scheduled a match for you, your opponent shows up here and you can message them on WhatsApp. Nothing to chat about yet.</div>`;
+    return;
+  }
+  box.innerHTML = chat.list.map((c) => `
+    <div class="glass list-item chat-item">
+      <div class="chat-left">
+        <button type="button" class="team-link" data-team-id="${c.opponent_id}">${crest({ logo: c.opponent_logo }, 'crest-md')}<span class="tl-name">${escapeHtml(c.opponent_name)}</span></button>
+        <div class="hint mono" style="margin-top:4px;">${escapeHtml(c.round_name || 'Fixture')} · ${c.kickoff ? escapeHtml(fmtDayTime(c.kickoff)) : 'time not set yet'}</div>
+      </div>
+      ${chatButtonHtml(c)}
+    </div>`).join('');
+}
+
 // ---------------------------------------------------------------- MY TEAM
 function renderMe(force) {
   const body = $('meBody');
@@ -652,9 +707,9 @@ function registerFormHtml() {
         <input id="regTeamName" type="text" placeholder="e.g. FC Nightfall" required minlength="2" maxlength="40"></div>
       <div class="field"><label for="regOwnerName">Your name (optional)</label>
         <input id="regOwnerName" type="text" placeholder="Who's playing" maxlength="60"></div>
-      <div class="field"><label for="regPhone">Phone number</label>
+      <div class="field"><label for="regPhone">WhatsApp phone number</label>
         <input id="regPhone" type="tel" placeholder="e.g. 080XXXXXXXX" required maxlength="20" inputmode="tel">
-        <div class="hint">Only the admin can see this. It is never shown on the site.</div></div>
+        <div class="hint">Never shown on the site. Only the admin — and an opponent you are drawn against, through the “Chat opponent” button — can reach it.</div></div>
       <div class="field"><label for="regPreferredTime">Best time for your matches</label>
         <input id="regPreferredTime" type="text" placeholder="e.g. Weekday evenings after 7pm" maxlength="120">
         <div class="hint">The admin uses this to pair you with opponents free at the same time.</div></div>
@@ -669,7 +724,7 @@ function registerFormHtml() {
       <ol class="how-list">
         <li>Register your team name, phone number and logo.</li>
         <li>You get a secret code — <strong>it is saved on this phone automatically</strong>, no typing later.</li>
-        <li>The admin schedules your fixtures.</li>
+        <li>The admin sets your fixtures — use <em>Chat opponent</em> to agree a time on WhatsApp.</li>
         <li>When it's your kick-off time, your match appears under <em>My Team</em>. Both players submit the score.</li>
         <li>If both scores match, the admin approves and the bracket updates.</li>
       </ol>
@@ -780,6 +835,7 @@ async function onSigninSubmit(e) {
   meKey = '';
   renderMe(true);
   loadMyFixtures();
+  loadChatContacts();
 }
 
 function renderMeRegistered(body) {
@@ -794,6 +850,8 @@ function renderMeRegistered(body) {
         <div style="margin-top:10px;"><button type="button" class="link-btn" id="forgetDeviceBtn">Not you? Remove this team from this phone</button></div>
       </div>
     </div>
+    <div class="section-head"><h2 style="font-size:1.25rem;">Chat with your opponents</h2><span class="sub">Opens WhatsApp — agree a time to play</span></div>
+    <div id="chatOpponents" style="margin-bottom:26px;"></div>
     <div class="section-head"><h2 style="font-size:1.25rem;">Submit a result</h2><span class="sub">Your match appears here at kick-off time</span></div>
     <div id="myFixtures"><div class="empty-state"><span class="loader"></span></div></div>`;
   $('forgetDeviceBtn').addEventListener('click', () => {
@@ -805,6 +863,7 @@ function renderMeRegistered(body) {
   box.addEventListener('submit', onFxSubmit);
   box.addEventListener('click', onFxClick);
   if (myFx.sig) renderMyFixtures();
+  renderChatList();
 }
 
 async function loadMyFixtures() {
