@@ -3,12 +3,12 @@
 // Live data (Supabase) and the Supabase CDN bundle are NEVER cached.
 // Strategy: network-first for our own files (so a new deploy shows up right
 // away), falling back to the cache only when offline.
-const CACHE_NAME = 'efootball-shell-v4';
+const CACHE_NAME = 'efootball-shell-v9';
 const SHELL_FILES = [
   './', 'index.html', 'css/style.css',
-  'js/main.js', 'js/config.js', 'js/theme.js', 'js/theme-init.js',
+  'js/main.js', 'js/config.js', 'js/theme-init.js', 'js/theme.js',
   'manifest.json',
-  'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-512-maskable.png'
+  'icons/icon-192.png', 'icons/icon-512.png', 'icons/icon-512-maskable.png', 'icons/apple-touch-icon.png'
 ];
 
 self.addEventListener('install', (event) => {
