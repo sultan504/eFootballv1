@@ -3,7 +3,7 @@
 // Live data (Supabase) and the Supabase CDN bundle are NEVER cached.
 // Strategy: network-first for our own files (so a new deploy shows up right
 // away), falling back to the cache only when offline.
-const CACHE_NAME = 'efootball-shell-v9';
+const CACHE_NAME = 'efootball-shell-v11';
 const SHELL_FILES = [
   './', 'index.html', 'css/style.css',
   'js/main.js', 'js/config.js', 'js/theme-init.js', 'js/theme.js',
@@ -44,5 +44,29 @@ self.addEventListener('fetch', (event) => {
         return response;
       })
       .catch(() => caches.match(event.request).then((hit) => hit || caches.match('index.html')))
+  );
+});
+
+// ---- phone alerts (Web Push) ------------------------------------------------
+self.addEventListener('push', (event) => {
+  let d = {};
+  try { d = event.data ? event.data.json() : {}; } catch (e) { d = { title: 'eFootball Tournament', body: event.data ? event.data.text() : '' }; }
+  event.waitUntil(self.registration.showNotification(d.title || 'eFootball Tournament', {
+    body: d.body || '',
+    icon: 'icons/icon-192.png',
+    badge: 'icons/icon-192.png',
+    tag: d.tag || 'efootball',
+    data: { url: d.url || './' }
+  }));
+});
+
+self.addEventListener('notificationclick', (event) => {
+  event.notification.close();
+  const url = (event.notification.data && event.notification.data.url) || './';
+  event.waitUntil(
+    self.clients.matchAll({ type: 'window', includeUncontrolled: true }).then((list) => {
+      for (const c of list) { if ('focus' in c) return c.focus(); }
+      return self.clients.openWindow(url);
+    })
   );
 });
