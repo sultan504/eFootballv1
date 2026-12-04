@@ -10,3 +10,7 @@ const sb = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
 // To add more: drop logo-41.svg, logo-42.svg ... into /logos and raise this
 // number (the database accepts logo-01 ... logo-99).
 const LOGO_COUNT = 40;
+
+// Phone alerts (Web Push). This PUBLIC key is safe to be here. The matching private
+// key lives only in Supabase (Edge Functions → Secrets). See NOTIFICATIONS_SETUP.md.
+const VAPID_PUBLIC_KEY = "BDWPqJnNZVY6F1U0IUJoE7PmubSE2b3M3luwdh0gWh9uSs3Jq7u2awQ4tzJIhWtXH3yzmRk0cpHAUlt1IJjGsDs";

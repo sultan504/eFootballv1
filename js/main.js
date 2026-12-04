@@ -50,8 +50,8 @@ function debounce(fn, ms) {
   return (...a) => { clearTimeout(t); t = setTimeout(() => fn(...a), ms); };
 }
 const safeLogo = (k) => (/^logo-\d{2}$/.test(k || '') ? k : 'logo-01');
-const fmtTime = (iso) => new Date(iso).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
-const fmtDayTime = (iso) => new Date(iso).toLocaleString([], { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' });
+const fmtTime = (iso) => new Date(iso).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit', hour12: true });
+const fmtDayTime = (iso) => new Date(iso).toLocaleString('en-US', { weekday: 'short', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', hour12: true });
 const fmtDate = (iso) => new Date(iso).toLocaleDateString([], { month: 'short', day: 'numeric' });
 const dayStart = (d) => { const x = new Date(d); x.setHours(0, 0, 0, 0); return x; };
 const addDays = (d, n) => { const x = new Date(d); x.setDate(x.getDate() + n); return x; };
@@ -76,6 +76,8 @@ function saveDevice(obj) {
   try { localStorage.setItem(DEVICE_KEY, JSON.stringify(obj)); return true; } catch (e) { return false; }
 }
 function clearDevice() {
+  forgetPushFor(device);
+  notif.items = []; notif.unread = 0; pushSynced = false; updateBell();
   device = null; myFx.list = []; myFx.sig = ''; chat.list = []; chat.sig = '';
   try { localStorage.removeItem(DEVICE_KEY); } catch (e) { /* ignore */ }
 }
@@ -111,7 +113,7 @@ if ('serviceWorker' in navigator) {
 function tick() {
   if (document.hidden) return;
   renderHome();
-  if (device) { loadMyFixtures(); loadChatContacts(); }
+  if (device) { loadMyFixtures(); loadChatContacts(); loadNotifications(); }
 }
 
 // ---------------------------------------------------------------- navigation
@@ -218,7 +220,7 @@ async function loadMatches() {
   allMatches = data || [];
   renderHome();
   renderBracket();
-  if (device) { loadMyFixtures(); loadChatContacts(); }
+  if (device) { loadMyFixtures(); loadChatContacts(); loadNotifications(); }
 }
 
 function subscribeRealtime() {
@@ -1032,3 +1034,152 @@ function initInstallPrompt() {
     banner.hidden = true;
   });
 }
+
+// ================================================================ NOTIFICATIONS
+// In-app inbox (bell) + optional phone alerts. Only exists for a signed-in team;
+// the server checks the team's secret code before returning anything.
+const notif = { items: [], unread: 0 };
+const NOTIF_ICON = { schedule: '🗓️', reminder: '⏰', approved: '✅', disputed: '⚠️', opp_submitted: '📝', announcement: '📣' };
+let pushSynced = false;
+
+async function loadNotifications() {
+  if (!device) { notif.items = []; notif.unread = 0; updateBell(); return; }
+  const { data, error } = await sb.rpc('my_notifications', { p_team_id: device.team_id, p_code: device.code });
+  if (!device || error || !data || !data.ok) return;
+  notif.items = data.items || [];
+  notif.unread = data.unread || 0;
+  updateBell();
+  if ($('notifModal').classList.contains('show')) renderNotifModal();
+}
+
+function updateBell() {
+  const bell = $('bellBtn'), badge = $('bellBadge');
+  if (!bell) return;
+  bell.hidden = !device;
+  badge.hidden = !notif.unread;
+  badge.textContent = notif.unread > 9 ? '9+' : String(notif.unread);
+}
+
+function timeAgo(iso) {
+  const mins = Math.floor((Date.now() - new Date(iso).getTime()) / 60000);
+  if (mins < 1) return 'Just now';
+  if (mins < 60) return mins + ' min ago';
+  if (mins < 1440) return Math.floor(mins / 60) + ' hr ago';
+  return fmtDayTime(iso);
+}
+
+function renderNotifModal() {
+  const list = notif.items.length
+    ? notif.items.map((n) => `<div class="notif-item ${n.read ? '' : 'is-unread'}">
+        <div class="notif-ico">${NOTIF_ICON[n.kind] || '🔔'}</div>
+        <div class="notif-main">
+          <div class="notif-title">${escapeHtml(n.title)}</div>
+          ${n.body ? `<div class="notif-body">${escapeHtml(n.body)}</div>` : ''}
+          <div class="hint" style="margin-top:4px;">${escapeHtml(timeAgo(n.at))}</div>
+        </div></div>`).join('')
+    : `<div class="empty-inline" style="padding:20px 0;">Nothing yet. Match times, reminders, results and announcements will show up here.</div>`;
+  $('notifBody').innerHTML = `<div id="pushBox"></div>${list}`;
+  renderPushBox();
+}
+
+async function openNotifications() {
+  if (!device) return;
+  $('notifModal').classList.add('show');
+  renderNotifModal();
+  await loadNotifications();
+  if (notif.unread > 0 && device) {
+    await sb.rpc('mark_notifications_read', { p_team_id: device.team_id, p_code: device.code });
+    notif.unread = 0;
+    updateBell();          // the list keeps its highlight until it is closed and reopened
+  }
+}
+
+// ---- phone alerts (Web Push)
+const pushConfigured = () => typeof VAPID_PUBLIC_KEY !== 'undefined' && !!VAPID_PUBLIC_KEY && 'serviceWorker' in navigator;
+
+function b64ToUint8(b64) {
+  const pad = '='.repeat((4 - (b64.length % 4)) % 4);
+  const raw = atob((b64 + pad).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from([...raw].map((c) => c.charCodeAt(0)));
+}
+
+async function savePushSub(sub) {
+  const j = sub.toJSON();
+  return sb.rpc('save_push_subscription', {
+    p_team_id: device.team_id, p_code: device.code,
+    p_endpoint: j.endpoint, p_p256dh: j.keys.p256dh, p_auth: j.keys.auth
+  });
+}
+
+async function renderPushBox() {
+  const box = $('pushBox');
+  if (!box || !pushConfigured()) return;
+  const isiOS = /iPad|iPhone|iPod/.test(navigator.userAgent);
+  const standalone = window.matchMedia('(display-mode: standalone)').matches || navigator.standalone;
+  if (isiOS && !standalone) {
+    box.innerHTML = `<div class="push-box"><div class="hint" style="margin:0;">To get alerts on your iPhone, first add this site to your Home Screen (Share → Add to Home Screen) and open it from there.</div></div>`;
+    return;
+  }
+  if (!('PushManager' in window) || !('Notification' in window)) return;
+  if (Notification.permission === 'denied') {
+    box.innerHTML = `<div class="push-box"><div class="hint" style="margin:0;">Phone alerts are blocked for this site. Allow notifications in your browser's site settings to turn them on.</div></div>`;
+    return;
+  }
+  let sub = null;
+  try { sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription(); } catch (e) { /* ignore */ }
+  if (sub && Notification.permission === 'granted') {
+    if (!pushSynced && device) { pushSynced = true; savePushSub(sub).catch(() => {}); }   // keep it tied to THIS team
+    box.innerHTML = `<div class="push-box is-on"><span>✅ Phone alerts are on</span><button type="button" class="link-btn" id="pushOffBtn">Turn off</button></div>`;
+    $('pushOffBtn').addEventListener('click', disablePush);
+  } else {
+    box.innerHTML = `<div class="push-box"><div><strong>Get alerts on this phone</strong><div class="hint" style="margin:2px 0 0;">Match times, reminders and results — even when the site is closed.</div></div>
+      <button type="button" class="btn btn-primary btn-sm" id="pushOnBtn">Turn on</button></div><div class="msg" id="pushMsg"></div>`;
+    $('pushOnBtn').addEventListener('click', enablePush);
+  }
+}
+
+async function enablePush() {
+  const msg = $('pushMsg');
+  const fail = (t) => { msg.className = 'msg show msg-err'; msg.textContent = t; };
+  try {
+    const perm = await Notification.requestPermission();
+    if (perm !== 'granted') { fail('Permission was not given, so alerts stay off.'); return; }
+    const reg = await navigator.serviceWorker.ready;
+    const sub = (await reg.pushManager.getSubscription())
+      || (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToUint8(VAPID_PUBLIC_KEY) }));
+    const { data, error } = await savePushSub(sub);
+    if (error || !data || !data.ok) { fail('Could not turn alerts on. Try again in a moment.'); return; }
+    pushSynced = true;
+    renderPushBox();
+  } catch (e) {
+    fail('Your browser could not turn alerts on.');
+  }
+}
+
+async function disablePush() {
+  try {
+    const sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription();
+    if (sub) {
+      if (device) await sb.rpc('remove_push_subscription', { p_team_id: device.team_id, p_code: device.code, p_endpoint: sub.endpoint });
+      await sub.unsubscribe();
+    }
+  } catch (e) { /* ignore */ }
+  pushSynced = false;
+  renderPushBox();
+}
+
+// when a team signs out of this phone, stop that team's alerts here
+async function forgetPushFor(dev) {
+  try {
+    if (!dev || !pushConfigured()) return;
+    const sub = await (await navigator.serviceWorker.ready).pushManager.getSubscription();
+    if (!sub) return;
+    await sb.rpc('remove_push_subscription', { p_team_id: dev.team_id, p_code: dev.code, p_endpoint: sub.endpoint });
+    await sub.unsubscribe();
+  } catch (e) { /* ignore */ }
+}
+
+document.addEventListener('DOMContentLoaded', () => {
+  $('bellBtn').addEventListener('click', openNotifications);
+  updateBell();
+});
