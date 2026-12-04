@@ -73,12 +73,14 @@ function readDevice() {
 }
 function saveDevice(obj) {
   device = obj;
+  updateBell();          // show the bell right away — no refresh needed
+  loadNotifications();   // fetch the inbox + unread badge straight after register / sign-in
   try { localStorage.setItem(DEVICE_KEY, JSON.stringify(obj)); return true; } catch (e) { return false; }
 }
 function clearDevice() {
   forgetPushFor(device);
-  notif.items = []; notif.unread = 0; pushSynced = false; updateBell();
   device = null; myFx.list = []; myFx.sig = ''; chat.list = []; chat.sig = '';
+  notif.items = []; notif.unread = 0; pushSynced = false; updateBell();   // after device=null so the bell hides immediately
   try { localStorage.removeItem(DEVICE_KEY); } catch (e) { /* ignore */ }
 }
 
